@@ -1,0 +1,154 @@
+package com.mainsailmobile.ui
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.net.wifi.WifiManager
+import android.os.Bundle
+import android.os.IBinder
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.isVisible
+import androidx.lifecycle.lifecycleScope
+import com.mainsailmobile.R
+import com.mainsailmobile.databinding.ActivityMainBinding
+import com.mainsailmobile.service.KlipperService
+import kotlinx.coroutines.launch
+import java.net.InetAddress
+import java.nio.ByteOrder
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private var klipperService: KlipperService? = null
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            klipperService = (binder as KlipperService.LocalBinder).getService()
+            observeService()
+        }
+        override fun onServiceDisconnected(name: ComponentName?) {
+            klipperService = null
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        setupButtons()
+        bindService(
+            Intent(this, KlipperService::class.java),
+            serviceConnection,
+            Context.BIND_AUTO_CREATE
+        )
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        unbindService(serviceConnection)
+    }
+
+    // ─── UI Setup ────────────────────────────────────────────────────────────
+
+    private fun setupButtons() {
+        binding.btnStart.setOnClickListener {
+            val intent = Intent(this, KlipperService::class.java)
+                .setAction(KlipperService.ACTION_START)
+            startForegroundService(intent)
+        }
+
+        binding.btnStop.setOnClickListener {
+            startService(
+                Intent(this, KlipperService::class.java)
+                    .setAction(KlipperService.ACTION_STOP)
+            )
+        }
+
+        binding.btnOpenBrowser.setOnClickListener {
+            val ip = getWifiIpAddress()
+            if (ip != null) {
+                startActivity(
+                    Intent(android.content.Intent.ACTION_VIEW).apply {
+                        data = android.net.Uri.parse("http://$ip")
+                    }
+                )
+            }
+        }
+    }
+
+    private fun observeService() {
+        val svc = klipperService ?: return
+
+        lifecycleScope.launch {
+            svc.status.collect { status ->
+                updateStatusUI(status)
+            }
+        }
+
+        lifecycleScope.launch {
+            svc.logLines.collect { lines ->
+                binding.tvLog.text = lines.takeLast(100).joinToString("\n")
+                // Auto-scroll to bottom
+                binding.scrollLog.post {
+                    binding.scrollLog.fullScroll(android.view.View.FOCUS_DOWN)
+                }
+            }
+        }
+    }
+
+    private fun updateStatusUI(status: KlipperService.ServiceStatus) {
+        val isRunning = status.state == KlipperService.State.RUNNING
+        val isStopped = status.state == KlipperService.State.STOPPED
+
+        binding.tvStatus.text = status.message
+        binding.btnStart.isEnabled = isStopped || status.state == KlipperService.State.ERROR
+        binding.btnStop.isEnabled  = !isStopped
+        binding.btnOpenBrowser.isVisible = isRunning
+
+        // Status indicator dot color
+        val colorRes = when (status.state) {
+            KlipperService.State.RUNNING  -> R.color.status_green
+            KlipperService.State.STARTING -> R.color.status_yellow
+            KlipperService.State.ERROR    -> R.color.status_red
+            KlipperService.State.STOPPED  -> R.color.status_grey
+        }
+        binding.viewStatusDot.setBackgroundResource(colorRes)
+
+        // Show IP when running
+        if (isRunning) {
+            val ip = getWifiIpAddress()
+            binding.tvIpAddress.text = if (ip != null) "http://$ip" else "IP unavailable"
+            binding.tvIpAddress.isVisible = true
+        } else {
+            binding.tvIpAddress.isVisible = false
+        }
+    }
+
+    // ─── Network ─────────────────────────────────────────────────────────────
+
+    private fun getWifiIpAddress(): String? {
+        val wifiManager = applicationContext.getSystemService(WifiManager::class.java)
+        val ip = wifiManager.connectionInfo.ipAddress
+        if (ip == 0) return null
+
+        val bytes = if (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN) {
+            byteArrayOf(
+                (ip and 0xFF).toByte(),
+                (ip shr 8 and 0xFF).toByte(),
+                (ip shr 16 and 0xFF).toByte(),
+                (ip shr 24 and 0xFF).toByte()
+            )
+        } else {
+            byteArrayOf(
+                (ip shr 24 and 0xFF).toByte(),
+                (ip shr 16 and 0xFF).toByte(),
+                (ip shr 8 and 0xFF).toByte(),
+                (ip and 0xFF).toByte()
+            )
+        }
+
+        return InetAddress.getByAddress(bytes).hostAddress
+    }
+}

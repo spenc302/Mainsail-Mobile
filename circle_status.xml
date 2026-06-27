@@ -1,0 +1,186 @@
+package com.mainsailmobile.usb
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import com.hoho.android.usbserial.driver.UsbSerialPort
+import com.hoho.android.usbserial.driver.UsbSerialProber
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+
+/**
+ * Opens a USB serial connection to the printer and exposes it as a PTY
+ * device path that Klipper can use as if it were /dev/ttyUSB0.
+ *
+ * PTY creation uses the openpty() syscall via a small native helper.
+ * Bytes are bridged bidirectionally between the USB port and the PTY.
+ */
+class UsbSerialBridge(
+    private val context: Context,
+    private val log: (String) -> Unit,
+) {
+    companion object {
+        private const val ACTION_USB_PERMISSION = "com.mainsailmobile.USB_PERMISSION"
+        private const val BAUD_RATE = 250000  // Standard Klipper baud
+    }
+
+    private var port: UsbSerialPort? = null
+    private var ptyMaster: Int = -1
+    private var ptySlavePath: String = ""
+    private var bridgeThread: Thread? = null
+    private var running = false
+
+    // ─── Public API ──────────────────────────────────────────────────────────
+
+    /**
+     * Find the first available USB serial device, request permission if needed,
+     * open it, create a PTY pair, start the bridge loop.
+     * Returns the PTY slave path (e.g. /dev/pts/3) for Klipper's serial config.
+     */
+    suspend fun open(): String = withContext(Dispatchers.IO) {
+        val usbManager = context.getSystemService(UsbManager::class.java)
+        val availableDrivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+
+        if (availableDrivers.isEmpty()) {
+            throw IOException("No USB serial devices found. Is the printer connected via OTG?")
+        }
+
+        val driver = availableDrivers.first()
+        val device = driver.device
+
+        log("Found USB device: ${device.productName} [${device.vendorId.hex()}:${device.productId.hex()}]")
+
+        // Request permission synchronously using a coroutine-friendly approach
+        if (!usbManager.hasPermission(device)) {
+            log("Requesting USB permission…")
+            requestPermission(usbManager, device)
+        }
+
+        val connection = usbManager.openDevice(device)
+            ?: throw IOException("Failed to open USB device — permission denied?")
+
+        port = driver.ports.first().also {
+            it.open(connection)
+            it.setParameters(BAUD_RATE, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
+        }
+
+        log("USB serial open @ ${BAUD_RATE} baud")
+
+        // Create PTY pair via JNI
+        val ptyPair = PtyHelper.openPty()
+        ptyMaster    = ptyPair.masterFd
+        ptySlavePath = ptyPair.slavePath
+
+        log("PTY slave: $ptySlavePath")
+
+        startBridgeLoop()
+
+        ptySlavePath
+    }
+
+    fun close() {
+        running = false
+        bridgeThread?.interrupt()
+        bridgeThread = null
+        runCatching { port?.close() }
+        if (ptyMaster != -1) {
+            PtyHelper.closeFd(ptyMaster)
+            ptyMaster = -1
+        }
+        log("USB bridge closed")
+    }
+
+    // ─── Internals ───────────────────────────────────────────────────────────
+
+    private fun startBridgeLoop() {
+        running = true
+        bridgeThread = Thread {
+            val usbBuf = ByteArray(4096)
+            val ptyBuf = ByteArray(4096)
+
+            log("Bridge loop started")
+            while (running) {
+                try {
+                    // USB → PTY
+                    val usbRead = port?.read(usbBuf, 20) ?: 0
+                    if (usbRead > 0) {
+                        PtyHelper.write(ptyMaster, usbBuf, usbRead)
+                    }
+
+                    // PTY → USB
+                    val ptyRead = PtyHelper.read(ptyMaster, ptyBuf, 20)
+                    if (ptyRead > 0) {
+                        port?.write(ptyBuf.copyOf(ptyRead), 100)
+                    }
+                } catch (e: Exception) {
+                    if (running) log("Bridge error: ${e.message}")
+                }
+            }
+            log("Bridge loop ended")
+        }.also { it.name = "usb-pty-bridge"; it.start() }
+    }
+
+    private suspend fun requestPermission(usbManager: UsbManager, device: UsbDevice) {
+        // Simple blocking approach: register a one-shot receiver and wait
+        var granted = false
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action == ACTION_USB_PERMISSION) {
+                    granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                }
+            }
+        }
+
+        val filter = IntentFilter(ACTION_USB_PERMISSION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+
+        val pi = PendingIntent.getBroadcast(
+            context, 0,
+            Intent(ACTION_USB_PERMISSION),
+            PendingIntent.FLAG_MUTABLE
+        )
+        usbManager.requestPermission(device, pi)
+
+        // Poll up to 30 seconds
+        val deadline = System.currentTimeMillis() + 30_000
+        while (!granted && System.currentTimeMillis() < deadline) {
+            withContext(Dispatchers.IO) { Thread.sleep(200) }
+        }
+
+        context.unregisterReceiver(receiver)
+        if (!granted) throw IOException("USB permission denied by user")
+    }
+
+    private fun Int.hex() = "0x${toString(16).uppercase().padStart(4, '0')}"
+}
+
+// ─── PTY Helper (JNI wrapper) ─────────────────────────────────────────────────
+
+/**
+ * Thin Kotlin wrapper around our native PTY functions.
+ * The actual openpty() / read() / write() / close() calls live in
+ * src/main/cpp/pty_helper.cpp and are compiled into libptyhelper.so.
+ */
+object PtyHelper {
+    data class PtyPair(val masterFd: Int, val slavePath: String)
+
+    init {
+        System.loadLibrary("ptyhelper")
+    }
+
+    external fun openPty(): PtyPair
+    external fun read(fd: Int, buf: ByteArray, timeoutMs: Int): Int
+    external fun write(fd: Int, buf: ByteArray, len: Int): Int
+    external fun closeFd(fd: Int)
+}

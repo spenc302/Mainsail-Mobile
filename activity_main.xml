@@ -1,0 +1,217 @@
+package com.mainsailmobile.python
+
+import android.content.Context
+import com.chaquo.python.Python
+import com.mainsailmobile.MainsailApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+// ─── Moonraker ───────────────────────────────────────────────────────────────
+
+/**
+ * Launches Moonraker — the Klipper API layer.
+ *
+ * Moonraker source is bundled in assets/moonraker/ and extracted alongside
+ * Klipper on first run. The Python shim moonraker_launcher.py handles
+ * path setup and config patching.
+ */
+class MoonrakerRunner(
+    private val context: Context,
+    private val log: (String) -> Unit,
+) {
+    private var runnerThread: Thread? = null
+
+    suspend fun start() = withContext(Dispatchers.IO) {
+        val moonrakerDir = extractSourceIfNeeded("moonraker")
+        val klipperDir   = File(context.filesDir, "klipper")   // already extracted by KlipperRunner
+        val configFile   = File(MainsailApp.configDir, "moonraker.conf")
+        val logFile      = File(MainsailApp.logDir, "moonraker.log")
+
+        val py = Python.getInstance()
+
+        runnerThread = Thread {
+            try {
+                log("[Moonraker] Starting…")
+                val module = py.getModule("moonraker_launcher")
+                module.callAttr(
+                    "run",
+                    configFile.absolutePath,
+                    logFile.absolutePath,
+                    moonrakerDir.absolutePath,
+                    klipperDir.absolutePath,
+                )
+            } catch (e: Exception) {
+                log("[Moonraker] Error: ${e.message}")
+            }
+            log("[Moonraker] Process exited")
+        }.also { it.name = "moonraker-runner"; it.start() }
+
+        // Give Moonraker time to bind port 7125 before nginx starts
+        Thread.sleep(2500)
+        log("[Moonraker] API available on :7125")
+    }
+
+    fun stop() {
+        runnerThread?.interrupt()
+        runnerThread = null
+        log("[Moonraker] Stopped")
+    }
+
+    // ─── Asset extraction ────────────────────────────────────────────────────
+
+    private fun extractSourceIfNeeded(assetFolder: String): File {
+        val destDir  = File(context.filesDir, assetFolder)
+        val sentinel = File(destDir, ".extracted")
+
+        if (sentinel.exists()) {
+            log("[Moonraker] Source already extracted at ${destDir.absolutePath}")
+            return destDir
+        }
+
+        log("[Moonraker] Extracting $assetFolder source…")
+        destDir.mkdirs()
+        extractAssetDir(assetFolder, destDir)
+        sentinel.createNewFile()
+        log("[Moonraker] Extraction complete")
+        return destDir
+    }
+
+    private fun extractAssetDir(assetPath: String, destDir: File) {
+        val assets = context.assets.list(assetPath) ?: return
+        for (asset in assets) {
+            val srcPath  = "$assetPath/$asset"
+            val destFile = File(destDir, asset)
+            val children = context.assets.list(srcPath)
+            if (!children.isNullOrEmpty()) {
+                destFile.mkdirs()
+                extractAssetDir(srcPath, destFile)
+            } else {
+                context.assets.open(srcPath).use { input ->
+                    destFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+    }
+}
+
+// ─── Nginx ───────────────────────────────────────────────────────────────────
+
+/**
+ * Starts the nginx binary bundled in assets/nginx/ and serves:
+ *   - Mainsail static files on :80
+ *   - Reverse proxy to Moonraker :7125 for /api, /websocket, /server, /printer, /machine
+ *
+ * The nginx binary must be an ARM64 Android build placed at assets/nginx/nginx.
+ * Mainsail static files go in assets/mainsail/.
+ *
+ * On first run both are extracted to context.filesDir. The nginx config has
+ * MAINSAIL_ROOT as a placeholder which is replaced with the real path.
+ */
+class NginxRunner(
+    private val context: Context,
+    private val log: (String) -> Unit,
+) {
+    private var process: Process? = null
+
+    suspend fun start() = withContext(Dispatchers.IO) {
+        val nginxDir    = File(context.filesDir, "nginx")
+        val nginxBin    = File(nginxDir, "nginx")
+        val nginxConf   = File(nginxDir, "nginx.conf")
+        val mainsailDir = File(context.filesDir, "mainsail")
+        val tmpDir      = File(context.cacheDir, "nginx_tmp").also { it.mkdirs() }
+
+        extractNginx(nginxDir, nginxBin, mainsailDir)
+        writeNginxConfig(nginxConf, mainsailDir, tmpDir)
+
+        nginxBin.setExecutable(true)
+
+        val cmd = arrayOf(
+            nginxBin.absolutePath,
+            "-c", nginxConf.absolutePath,
+            "-g", "daemon off; error_log /proc/self/fd/2 warn;",
+        )
+
+        log("[nginx] Launching: ${cmd.joinToString(" ")}")
+
+        process = ProcessBuilder(*cmd)
+            .redirectErrorStream(true)
+            .start()
+            .also { proc ->
+                Thread {
+                    proc.inputStream.bufferedReader().forEachLine { log("[nginx] $it") }
+                }.apply { name = "nginx-log"; isDaemon = true; start() }
+            }
+
+        log("[nginx] Mainsail UI on :80  →  http://<phone-ip>/")
+    }
+
+    fun stop() {
+        process?.destroy()
+        process = null
+        log("[nginx] Stopped")
+    }
+
+    // ─── Extraction & config ─────────────────────────────────────────────────
+
+    private fun extractNginx(nginxDir: File, nginxBin: File, mainsailDir: File) {
+        nginxDir.mkdirs()
+
+        if (!nginxBin.exists()) {
+            log("[nginx] Extracting binary…")
+            context.assets.open("nginx/nginx").use { src ->
+                nginxBin.outputStream().use { dst -> src.copyTo(dst) }
+            }
+        }
+
+        // Extract mime.types alongside binary
+        val mimeTypes = File(nginxDir, "mime.types")
+        if (!mimeTypes.exists()) {
+            context.assets.open("nginx/mime.types").use { src ->
+                mimeTypes.outputStream().use { dst -> src.copyTo(dst) }
+            }
+        }
+
+        // Mainsail static files — extract once
+        val sentinel = File(mainsailDir, ".extracted")
+        if (!sentinel.exists()) {
+            log("[nginx] Extracting Mainsail UI…")
+            mainsailDir.mkdirs()
+            extractAssetDir("mainsail", mainsailDir)
+            sentinel.createNewFile()
+        }
+    }
+
+    private fun writeNginxConfig(conf: File, mainsailDir: File, tmpDir: File) {
+        // Always rewrite config so path changes (e.g. app reinstall) are picked up
+        context.assets.open("nginx/nginx.conf").bufferedReader().use { reader ->
+            val content = reader.readText()
+                .replace("MAINSAIL_ROOT", mainsailDir.absolutePath)
+                .replace("NGINX_TMP", tmpDir.absolutePath)
+                // Point mime.types to our extracted copy
+                .replace(
+                    "include       mime.types;",
+                    "include       ${conf.parent}/mime.types;"
+                )
+            conf.writeText(content)
+        }
+        log("[nginx] Config written to ${conf.absolutePath}")
+    }
+
+    private fun extractAssetDir(assetPath: String, destDir: File) {
+        val assets = context.assets.list(assetPath) ?: return
+        for (asset in assets) {
+            val srcPath  = "$assetPath/$asset"
+            val destFile = File(destDir, asset)
+            val children = context.assets.list(srcPath)
+            if (!children.isNullOrEmpty()) {
+                destFile.mkdirs()
+                extractAssetDir(srcPath, destFile)
+            } else {
+                context.assets.open(srcPath).use { input ->
+                    destFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+    }
+}

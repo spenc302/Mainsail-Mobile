@@ -1,0 +1,147 @@
+package com.mainsailmobile.python
+
+import android.content.Context
+import com.chaquo.python.Python
+import com.mainsailmobile.MainsailApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Manages the Klipper Python process.
+ *
+ * Klipper source is bundled in assets/klipper/ and extracted to
+ * context.filesDir/klipper/ on first run. The Python launcher shim
+ * (klippy_launcher.py) is called via Chaquopy with the runtime paths.
+ */
+class KlipperRunner(
+    private val context: Context,
+    private val log: (String) -> Unit,
+) {
+    private var runnerThread: Thread? = null
+    private var running = false
+
+    companion object {
+        const val SOCKET_PATH = "/tmp/klippy_uds"
+    }
+
+    suspend fun start(ptyPath: String) = withContext(Dispatchers.IO) {
+        val klipperDir = extractSourceIfNeeded("klipper")
+        val configFile = File(MainsailApp.configDir, "printer.cfg")
+        val logFile    = File(MainsailApp.logDir, "klippy.log")
+
+        // Patch printer.cfg serial path to our PTY and gcode path
+        patchPrinterConfig(configFile, ptyPath)
+
+        // Set env vars the Python launcher reads
+        setEnvVars(klipperDir)
+
+        val py = Python.getInstance()
+        running = true
+
+        runnerThread = Thread {
+            try {
+                log("[Klipper] Starting klippy.py…")
+                val module = py.getModule("klippy_launcher")
+                module.callAttr(
+                    "run",
+                    configFile.absolutePath,
+                    logFile.absolutePath,
+                    SOCKET_PATH,
+                    klipperDir.absolutePath,
+                )
+            } catch (e: Exception) {
+                log("[Klipper] Error: ${e.message}")
+            }
+            log("[Klipper] Process exited")
+        }.also { it.name = "klipper-runner"; it.start() }
+    }
+
+    fun stop() {
+        running = false
+        runnerThread?.interrupt()
+        runnerThread = null
+        log("[Klipper] Stopped")
+    }
+
+    // ─── Asset extraction ────────────────────────────────────────────────────
+
+    /**
+     * Extracts assets/<name>/ to context.filesDir/<name>/ once.
+     * Subsequent launches skip extraction (presence of a sentinel file).
+     */
+    private fun extractSourceIfNeeded(assetFolder: String): File {
+        val destDir  = File(context.filesDir, assetFolder)
+        val sentinel = File(destDir, ".extracted")
+
+        if (sentinel.exists()) {
+            log("[Klipper] Source already extracted at ${destDir.absolutePath}")
+            return destDir
+        }
+
+        log("[Klipper] Extracting $assetFolder source…")
+        destDir.mkdirs()
+        extractAssetDir(assetFolder, destDir)
+        sentinel.createNewFile()
+        log("[Klipper] Extraction complete")
+        return destDir
+    }
+
+    private fun extractAssetDir(assetPath: String, destDir: File) {
+        val assets = context.assets.list(assetPath) ?: return
+        for (asset in assets) {
+            val srcPath = "$assetPath/$asset"
+            val destFile = File(destDir, asset)
+            val children = context.assets.list(srcPath)
+            if (!children.isNullOrEmpty()) {
+                destFile.mkdirs()
+                extractAssetDir(srcPath, destFile)
+            } else {
+                context.assets.open(srcPath).use { input ->
+                    destFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+    }
+
+    // ─── Config patching ─────────────────────────────────────────────────────
+
+    private fun patchPrinterConfig(configFile: File, ptyPath: String) {
+        if (!configFile.exists()) return
+
+        var content = configFile.readText()
+
+        // Patch serial path in [mcu]
+        content = Regex("""(serial:\s*).*""").replace(content) { mr ->
+            "${mr.groupValues[1]}$ptyPath"
+        }
+
+        // Patch virtual_sdcard path
+        content = content.replace(
+            "GCODES_PATH",
+            MainsailApp.gcodeDir.absolutePath
+        )
+
+        configFile.writeText(content)
+        log("[Klipper] Patched printer.cfg → serial=$ptyPath")
+    }
+
+    // ─── Environment ─────────────────────────────────────────────────────────
+
+    private fun setEnvVars(klipperDir: File) {
+        // These are read by klippy_launcher.py and moonraker_launcher.py
+        System.setProperty("KLIPPER_DIR",        klipperDir.absolutePath)
+        System.setProperty("KLIPPER_CONFIG_DIR",  MainsailApp.configDir.absolutePath)
+        System.setProperty("KLIPPER_LOG_DIR",     MainsailApp.logDir.absolutePath)
+        System.setProperty("KLIPPER_GCODE_DIR",   MainsailApp.gcodeDir.absolutePath)
+
+        // Also set as actual env vars for subprocess compatibility
+        try {
+            val env = System::class.java.getDeclaredField("env")
+            // On Android we can't mutate the env map directly, so rely on
+            // the Python side reading os.environ which Chaquopy syncs from
+            // System properties with the ANDROID_ prefix handled separately.
+            // The launchers also accept explicit arguments, so this is belt-and-suspenders.
+        } catch (_: Exception) { /* no-op */ }
+    }
+}

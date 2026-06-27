@@ -1,0 +1,95 @@
+package com.mainsailmobile
+
+import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.os.Build
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
+import java.io.File
+
+class MainsailApp : Application() {
+
+    companion object {
+        const val CHANNEL_ID_SERVICE = "klipper_service"
+        const val CHANNEL_ID_STATUS  = "klipper_status"
+
+        lateinit var instance: MainsailApp
+            private set
+
+        // Directories accessible to Klipper / Moonraker
+        lateinit var configDir: File
+        lateinit var gcodeDir: File
+        lateinit var logDir: File
+        lateinit var dataDir: File
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+
+        setupDirectories()
+        setupNotificationChannels()
+        startPython()
+    }
+
+    private fun setupDirectories() {
+        // Use external files dir so gcodes are accessible via USB file transfer
+        val base = getExternalFilesDir(null) ?: filesDir
+
+        configDir = File(base, "config").also { it.mkdirs() }
+        gcodeDir  = File(base, "gcodes").also { it.mkdirs() }
+        logDir    = File(base, "logs").also { it.mkdirs() }
+        dataDir   = File(base, "data").also { it.mkdirs() }
+
+        // Copy default printer.cfg if not present
+        val defaultCfg = File(configDir, "printer.cfg")
+        if (!defaultCfg.exists()) {
+            assets.open("configs/printer.cfg.default").use { input ->
+                defaultCfg.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+
+        // Copy moonraker.conf if not present
+        val moonrakerCfg = File(configDir, "moonraker.conf")
+        if (!moonrakerCfg.exists()) {
+            assets.open("configs/moonraker.conf.default").use { input ->
+                moonrakerCfg.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+    }
+
+    private fun setupNotificationChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+
+            // Persistent service notification (low importance — no sound)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID_SERVICE,
+                    "Klipper Service",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Shows while Klipper is running"
+                }
+            )
+
+            // Status alerts (print done, errors)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID_STATUS,
+                    "Print Status",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Print complete, errors, and alerts"
+                }
+            )
+        }
+    }
+
+    private fun startPython() {
+        if (!Python.isStarted()) {
+            Python.start(AndroidPlatform(this))
+        }
+    }
+}
